@@ -1,0 +1,1259 @@
+diff --git a/lib/utilities/quiz_items.dart b/lib/utilities/quiz_items.dart
+new file mode 100644
+index 0000000..1368229
+--- /dev/null
++++ b/lib/utilities/quiz_items.dart
+@@ -0,0 +1,69 @@
++import 'package:quizflow/models/word.dart';
++import 'package:quizflow/utilities/database.dart';
++
++/// A word together with its answers, loaded once so the quiz modes can
++/// build questions without hitting the database for every question.
++class QuizItem {
++  final Word word;
++  final List<String> answers;
++
++  const QuizItem({required this.word, required this.answers});
++
++  String get term => word.word ?? "";
++
++  /// The main answer, used when a single answer has to be displayed.
++  String get answer => answers.first;
++
++  /// Loads the answers for [words]. Words without any answer are skipped,
++  /// because no question can be built from them.
++  static Future<List<QuizItem>> load(List<Word> words) async {
++    final items = <QuizItem>[];
++    for (final word in words) {
++      if (word.id == null) continue;
++      final answers = await DatabaseService.getAnswersFromWord(word.id!);
++      final texts = answers
++          .map((a) => a.answer ?? "")
++          .where((a) => a.trim().isNotEmpty)
++          .toList();
++      if (texts.isEmpty) continue;
++      items.add(QuizItem(word: word, answers: texts));
++    }
++    return items;
++  }
++}
++
++/// Same normalization as the Write mode uses.
++String normalizeText(String? str) {
++  var result = str ?? "";
++  for (final char in ["?", "!", ".", ",", ";", ":"]) {
++    result = result.replaceAll(char, "");
++  }
++  return result.toLowerCase().trim();
++}
++
++/// True if [input] matches one of [answers] (ignoring case and punctuation).
++bool isAnswerCorrect(String input, List<String> answers) {
++  final normalizedInput = normalizeText(input);
++  if (normalizedInput.isEmpty) return false;
++  return answers.any((a) => normalizeText(a) == normalizedInput);
++}
++
++/// Picks up to [count] wrong options from [pool], never returning anything
++/// equal to one of the [exclude] texts and never returning duplicates.
++List<String> pickDistractors({
++  required List<String> exclude,
++  required List<String> pool,
++  int count = 3,
++}) {
++  final excluded = exclude.map(normalizeText).toSet();
++  final seen = <String>{};
++  final candidates = <String>[];
++  for (final option in pool) {
++    final normalized = normalizeText(option);
++    if (excluded.contains(normalized)) continue;
++    if (!seen.add(normalized)) continue;
++    candidates.add(option);
++  }
++  candidates.shuffle();
++  return candidates.take(count).toList();
++}
+diff --git a/lib/widgets/choice_buttons.dart b/lib/widgets/choice_buttons.dart
+new file mode 100644
+index 0000000..feae949
+--- /dev/null
++++ b/lib/widgets/choice_buttons.dart
+@@ -0,0 +1,55 @@
++import 'package:flutter/material.dart';
++
++/// A column of answer buttons. Once [revealed] is true the buttons are
++/// disabled, the correct option turns green and a wrong pick turns red.
++class ChoiceButtons extends StatelessWidget {
++  final List<String> options;
++  final List<String> correct;
++  final String? selected;
++  final bool revealed;
++  final ValueChanged<String> onSelect;
++
++  const ChoiceButtons({
++    super.key,
++    required this.options,
++    required this.correct,
++    required this.selected,
++    required this.revealed,
++    required this.onSelect,
++  });
++
++  Color? _colorFor(String option) {
++    if (!revealed) return null;
++    if (correct.contains(option)) return Colors.green.shade200;
++    if (option == selected) return Colors.red.shade200;
++    return null;
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    return Column(
++      children: [
++        for (final option in options)
++          Padding(
++            padding: const EdgeInsets.symmetric(vertical: 4),
++            child: SizedBox(
++              width: double.infinity,
++              child: ElevatedButton(
++                style: ElevatedButton.styleFrom(
++                  backgroundColor: _colorFor(option),
++                  disabledBackgroundColor: _colorFor(option),
++                  disabledForegroundColor: Colors.black87,
++                  padding: const EdgeInsets.symmetric(
++                    vertical: 14,
++                    horizontal: 12,
++                  ),
++                ),
++                onPressed: revealed ? null : () => onSelect(option),
++                child: Text(option, textAlign: TextAlign.center),
++              ),
++            ),
++          ),
++      ],
++    );
++  }
++}
+diff --git a/lib/widgets/learn_page.dart b/lib/widgets/learn_page.dart
+new file mode 100644
+index 0000000..c4a4e6c
+--- /dev/null
++++ b/lib/widgets/learn_page.dart
+@@ -0,0 +1,328 @@
++import 'dart:math';
++
++import 'package:flutter/material.dart';
++import 'package:quizflow/models/word.dart';
++import 'package:quizflow/pages_layout.dart';
++import 'package:quizflow/utilities/quiz_items.dart';
++import 'package:quizflow/widgets/choice_buttons.dart';
++import 'package:quizflow/widgets/result_page.dart';
++
++class _LearnCard {
++  final QuizItem item;
++  int level = 0;
++  bool everWrong = false;
++  bool seen = false;
++
++  _LearnCard(this.item);
++}
++
++/// Adaptive learning mode. Every card has to be answered correctly three
++/// times in a row of growing difficulty (choose the answer, choose the
++/// term, type the answer). A mistake sends the card back to the first
++/// step and brings it back sooner.
++class LearnPage extends StatefulWidget {
++  final List<Word> words;
++  const LearnPage({super.key, required this.words});
++
++  @override
++  State<LearnPage> createState() => _LearnPageState();
++}
++
++class _LearnPageState extends State<LearnPage> {
++  static const int _masteredLevel = 3;
++
++  final TextEditingController _controller = TextEditingController();
++  final List<_LearnCard> _cards = [];
++  final List<_LearnCard> _queue = [];
++  List<String> _termPool = [];
++  List<String> _answerPool = [];
++  bool _loading = true;
++
++  _LearnCard? _current;
++  String _instruction = "";
++  String _prompt = "";
++  List<String> _correctAnswers = [];
++  List<String> _options = [];
++  bool _written = false;
++
++  bool _revealed = false;
++  bool _lastCorrect = false;
++  String? _selected;
++
++  @override
++  void initState() {
++    super.initState();
++    _load();
++  }
++
++  @override
++  void dispose() {
++    _controller.dispose();
++    super.dispose();
++  }
++
++  Future<void> _load() async {
++    final items = await QuizItem.load(widget.words);
++    if (!mounted) return;
++    for (final item in items) {
++      _cards.add(_LearnCard(item));
++    }
++    _queue.addAll(_cards);
++    _queue.shuffle();
++    _termPool = items.map((i) => i.term).toList();
++    _answerPool = items.map((i) => i.answer).toList();
++    setState(() {
++      _loading = false;
++    });
++    _nextCard();
++  }
++
++  void _nextCard() {
++    if (_queue.isEmpty) {
++      if (_cards.isNotEmpty) _finish();
++      return;
++    }
++
++    final card = _queue.removeAt(0);
++    card.seen = true;
++    final item = card.item;
++
++    var prompt = item.term;
++    var correct = item.answers;
++    var options = <String>[];
++    var written = true;
++    var instruction = "Type the answer";
++
++    if (card.level == 0) {
++      final distractors = pickDistractors(
++        exclude: item.answers,
++        pool: _answerPool,
++        count: 3,
++      );
++      if (distractors.length >= 2) {
++        options = <String>[item.answer, ...distractors];
++        options.shuffle();
++        correct = [item.answer];
++        written = false;
++        instruction = "Choose the correct answer";
++      }
++    } else if (card.level == 1) {
++      final distractors = pickDistractors(
++        exclude: [item.term],
++        pool: _termPool,
++        count: 3,
++      );
++      if (distractors.length >= 2) {
++        options = <String>[item.term, ...distractors];
++        options.shuffle();
++        prompt = item.answer;
++        correct = [item.term];
++        written = false;
++        instruction = "Choose the matching term";
++      }
++    }
++
++    setState(() {
++      _current = card;
++      _prompt = prompt;
++      _correctAnswers = correct;
++      _options = options;
++      _written = written;
++      _instruction = instruction;
++      _revealed = false;
++      _lastCorrect = false;
++      _selected = null;
++      _controller.clear();
++    });
++  }
++
++  void _submit(bool correct, {String? selected}) {
++    final card = _current;
++    if (card == null) return;
++    setState(() {
++      _revealed = true;
++      _lastCorrect = correct;
++      _selected = selected;
++      if (correct) {
++        card.level++;
++      } else {
++        card.level = 0;
++        card.everWrong = true;
++      }
++    });
++  }
++
++  void _continue() {
++    final card = _current;
++    if (card != null && card.level < _masteredLevel) {
++      // Wrong cards come back sooner than the ones answered correctly.
++      final position = _lastCorrect ? 5 : 2;
++      _queue.insert(min(position, _queue.length), card);
++    }
++    _nextCard();
++  }
++
++  void _finish() {
++    if (!mounted) return;
++    final correctWords =
++        _cards.where((c) => !c.everWrong).map((c) => c.item.word).toList();
++    final incorrectWords =
++        _cards.where((c) => c.everWrong).map((c) => c.item.word).toList();
++    final retryWords = List<Word>.of(incorrectWords);
++
++    Navigator.of(context).pushReplacement(
++      MaterialPageRoute(
++        builder: (context) => ResultPage(
++          correctWords: correctWords,
++          incorrectWords: incorrectWords,
++          tryAgainWithIncorrectPage: MaterialPageRoute(
++            builder: (context) => PagesLayout(
++              displayNavBar: false,
++              child: LearnPage(words: retryWords),
++            ),
++          ),
++        ),
++      ),
++    );
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    if (_loading) {
++      return Scaffold(
++        appBar: AppBar(title: const Text("Learn")),
++        body: const Center(child: CircularProgressIndicator()),
++      );
++    }
++    if (_cards.isEmpty) {
++      return Scaffold(
++        appBar: AppBar(title: const Text("Learn")),
++        body: const Center(child: Text("No cards with answers to learn.")),
++      );
++    }
++
++    final mastered = _cards.where((c) => c.level >= _masteredLevel).length;
++    final fresh = _cards.where((c) => !c.seen).length;
++    final inProgress = _cards.length - mastered - fresh;
++    final steps = _cards.fold<int>(
++      0,
++      (sum, c) => sum + min(c.level, _masteredLevel),
++    );
++    final progress = steps / (_cards.length * _masteredLevel);
++
++    return Scaffold(
++      appBar: AppBar(title: const Text("Learn")),
++      body: SafeArea(
++        child: SingleChildScrollView(
++          padding: const EdgeInsets.all(16),
++          child: Column(
++            crossAxisAlignment: CrossAxisAlignment.stretch,
++            children: [
++              LinearProgressIndicator(value: progress),
++              const SizedBox(height: 8),
++              Text(
++                "${(progress * 100).round()}%  ·  Learned $mastered  ·  "
++                "In progress $inProgress  ·  New $fresh",
++                textAlign: TextAlign.center,
++                style: const TextStyle(fontSize: 12),
++              ),
++              const SizedBox(height: 16),
++              Text(_instruction, textAlign: TextAlign.center),
++              const SizedBox(height: 8),
++              Card(
++                child: Padding(
++                  padding: const EdgeInsets.all(20),
++                  child: Text(
++                    _prompt,
++                    textAlign: TextAlign.center,
++                    style: const TextStyle(fontSize: 24),
++                  ),
++                ),
++              ),
++              const SizedBox(height: 16),
++              if (_written) ...[
++                TextField(
++                  controller: _controller,
++                  enabled: !_revealed,
++                  decoration: const InputDecoration(
++                    labelText: "Type the answer",
++                    border: OutlineInputBorder(),
++                  ),
++                  onSubmitted: (text) {
++                    if (_revealed) return;
++                    _submit(isAnswerCorrect(text, _correctAnswers));
++                  },
++                ),
++                const SizedBox(height: 8),
++                Row(
++                  children: [
++                    Expanded(
++                      child: ElevatedButton(
++                        onPressed: _revealed
++                            ? null
++                            : () => _submit(
++                                  isAnswerCorrect(
++                                    _controller.text,
++                                    _correctAnswers,
++                                  ),
++                                ),
++                        child: const Text("Check"),
++                      ),
++                    ),
++                    const SizedBox(width: 12),
++                    Expanded(
++                      child: OutlinedButton(
++                        onPressed: _revealed ? null : () => _submit(false),
++                        child: const Text("Don't know"),
++                      ),
++                    ),
++                  ],
++                ),
++              ] else ...[
++                ChoiceButtons(
++                  options: _options,
++                  correct: _correctAnswers,
++                  selected: _selected,
++                  revealed: _revealed,
++                  onSelect: (option) =>
++                      _submit(_correctAnswers.contains(option), selected: option),
++                ),
++                if (!_revealed)
++                  TextButton(
++                    onPressed: () => _submit(false),
++                    child: const Text("Don't know"),
++                  ),
++              ],
++              if (_revealed) ...[
++                const SizedBox(height: 16),
++                Text(
++                  _lastCorrect ? "Correct! 😊👏" : "Not quite 🫣",
++                  textAlign: TextAlign.center,
++                  style: TextStyle(
++                    fontSize: 18,
++                    fontWeight: FontWeight.bold,
++                    color: _lastCorrect ? Colors.green : Colors.red,
++                  ),
++                ),
++                if (!_lastCorrect)
++                  Padding(
++                    padding: const EdgeInsets.only(top: 8),
++                    child: Text(
++                      "Correct answer: ${_correctAnswers.join(" / ")}",
++                      textAlign: TextAlign.center,
++                      style: const TextStyle(fontWeight: FontWeight.bold),
++                    ),
++                  ),
++                const SizedBox(height: 16),
++                ElevatedButton(
++                  onPressed: _continue,
++                  child: const Text("Continue"),
++                ),
++              ],
++            ],
++          ),
++        ),
++      ),
++    );
++  }
++}
+diff --git a/lib/widgets/match_page.dart b/lib/widgets/match_page.dart
+new file mode 100644
+index 0000000..4d8eb0c
+--- /dev/null
++++ b/lib/widgets/match_page.dart
+@@ -0,0 +1,243 @@
++import 'dart:async';
++import 'dart:math';
++
++import 'package:flutter/material.dart';
++import 'package:quizflow/models/word.dart';
++import 'package:quizflow/utilities/quiz_items.dart';
++
++class _Tile {
++  final int pairId;
++  final String text;
++  bool matched = false;
++  bool wrong = false;
++
++  _Tile(this.pairId, this.text);
++}
++
++/// Timed matching game: tap a term and its answer to make the pair
++/// disappear. Cards are played in rounds of up to six pairs.
++class MatchPage extends StatefulWidget {
++  final List<Word> words;
++  const MatchPage({super.key, required this.words});
++
++  @override
++  State<MatchPage> createState() => _MatchPageState();
++}
++
++class _MatchPageState extends State<MatchPage> {
++  static const int _pairsPerRound = 6;
++
++  final Stopwatch _stopwatch = Stopwatch();
++  Timer? _timer;
++  List<QuizItem> _items = [];
++  List<QuizItem> _remaining = [];
++  List<_Tile> _tiles = [];
++  int? _selectedIndex;
++  int _matchedInRound = 0;
++  int _roundPairs = 0;
++  bool _busy = false;
++  bool _loading = true;
++
++  @override
++  void initState() {
++    super.initState();
++    _load();
++  }
++
++  @override
++  void dispose() {
++    _timer?.cancel();
++    super.dispose();
++  }
++
++  Future<void> _load() async {
++    final items = await QuizItem.load(widget.words);
++    if (!mounted) return;
++    setState(() {
++      _items = items;
++      _loading = false;
++    });
++    if (_items.length >= 2) _start();
++  }
++
++  void _start() {
++    _remaining = List<QuizItem>.of(_items);
++    _remaining.shuffle();
++    _stopwatch.reset();
++    _stopwatch.start();
++    _timer?.cancel();
++    _timer = Timer.periodic(const Duration(milliseconds: 100), (_) {
++      if (mounted) setState(() {});
++    });
++    _nextRound();
++  }
++
++  void _nextRound() {
++    var count = min(_pairsPerRound, _remaining.length);
++    // Avoid a last round with a single trivial pair.
++    if (_remaining.length - count == 1) count++;
++
++    final roundItems = _remaining.take(count).toList();
++    _remaining.removeRange(0, count);
++
++    final tiles = <_Tile>[];
++    for (var i = 0; i < roundItems.length; i++) {
++      tiles.add(_Tile(i, roundItems[i].term));
++      tiles.add(_Tile(i, roundItems[i].answer));
++    }
++    tiles.shuffle();
++
++    setState(() {
++      _tiles = tiles;
++      _roundPairs = roundItems.length;
++      _matchedInRound = 0;
++      _selectedIndex = null;
++      _busy = false;
++    });
++  }
++
++  void _onTap(int index) {
++    if (_busy) return;
++    final tile = _tiles[index];
++    if (tile.matched) return;
++
++    final selectedIndex = _selectedIndex;
++    if (selectedIndex == null) {
++      setState(() => _selectedIndex = index);
++      return;
++    }
++    if (selectedIndex == index) {
++      setState(() => _selectedIndex = null);
++      return;
++    }
++
++    final first = _tiles[selectedIndex];
++    if (first.pairId == tile.pairId) {
++      setState(() {
++        first.matched = true;
++        tile.matched = true;
++        _selectedIndex = null;
++        _matchedInRound++;
++      });
++      if (_matchedInRound == _roundPairs) {
++        _busy = true;
++        Future.delayed(const Duration(milliseconds: 400), () {
++          if (!mounted) return;
++          if (_remaining.isEmpty) {
++            _finish();
++          } else {
++            _nextRound();
++          }
++        });
++      }
++    } else {
++      setState(() {
++        first.wrong = true;
++        tile.wrong = true;
++        _busy = true;
++      });
++      Future.delayed(const Duration(milliseconds: 500), () {
++        if (!mounted) return;
++        setState(() {
++          first.wrong = false;
++          tile.wrong = false;
++          _selectedIndex = null;
++          _busy = false;
++        });
++      });
++    }
++  }
++
++  void _finish() {
++    _stopwatch.stop();
++    _timer?.cancel();
++    final seconds = (_stopwatch.elapsedMilliseconds / 1000).toStringAsFixed(1);
++
++    showDialog(
++      context: context,
++      barrierDismissible: false,
++      builder: (dialogContext) => AlertDialog(
++        title: const Text("All matched! 🎉"),
++        content: Text("Your time: $seconds s"),
++        actions: [
++          TextButton(
++            onPressed: () {
++              Navigator.of(dialogContext).pop();
++              _start();
++            },
++            child: const Text("Play again"),
++          ),
++          TextButton(
++            onPressed: () {
++              Navigator.of(dialogContext).pop();
++              Navigator.of(context).pop();
++            },
++            child: const Text("Close"),
++          ),
++        ],
++      ),
++    );
++  }
++
++  Widget _buildTile(int index) {
++    final tile = _tiles[index];
++    if (tile.matched) return const SizedBox.shrink();
++
++    Color? color;
++    if (tile.wrong) {
++      color = Theme.of(context).colorScheme.errorContainer;
++    } else if (_selectedIndex == index) {
++      color = Theme.of(context).colorScheme.primaryContainer;
++    }
++
++    return Card(
++      color: color,
++      child: InkWell(
++        onTap: () => _onTap(index),
++        child: Center(
++          child: Padding(
++            padding: const EdgeInsets.all(8),
++            child: Text(tile.text, textAlign: TextAlign.center),
++          ),
++        ),
++      ),
++    );
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    if (_loading) {
++      return Scaffold(
++        appBar: AppBar(title: const Text("Match")),
++        body: const Center(child: CircularProgressIndicator()),
++      );
++    }
++    if (_items.length < 2) {
++      return Scaffold(
++        appBar: AppBar(title: const Text("Match")),
++        body: const Center(
++          child: Text("Select at least 2 cards with answers to play Match."),
++        ),
++      );
++    }
++
++    final seconds = (_stopwatch.elapsedMilliseconds / 1000).toStringAsFixed(1);
++
++    return Scaffold(
++      appBar: AppBar(title: Text("Match  $seconds s")),
++      body: SafeArea(
++        child: GridView.builder(
++          padding: const EdgeInsets.all(8),
++          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
++            crossAxisCount: 2,
++            mainAxisExtent: 90,
++            crossAxisSpacing: 8,
++            mainAxisSpacing: 8,
++          ),
++          itemCount: _tiles.length,
++          itemBuilder: (context, index) => _buildTile(index),
++        ),
++      ),
++    );
++  }
++}
+diff --git a/lib/widgets/select_cards_page.dart b/lib/widgets/select_cards_page.dart
+new file mode 100644
+index 0000000..399451d
+--- /dev/null
++++ b/lib/widgets/select_cards_page.dart
+@@ -0,0 +1,127 @@
++import 'package:flutter/material.dart';
++import 'package:quizflow/models/word.dart';
++import 'package:quizflow/pages_layout.dart';
++import 'package:quizflow/widgets/flashcards_page.dart';
++import 'package:quizflow/widgets/learn_page.dart';
++import 'package:quizflow/widgets/match_page.dart';
++import 'package:quizflow/widgets/test_page.dart';
++import 'package:quizflow/widgets/write_page.dart';
++
++/// Lets the user tick any cards of a list (not only a continuous range)
++/// and start a study mode with just those cards.
++class SelectCardsPage extends StatefulWidget {
++  final List<Word> words;
++  const SelectCardsPage({super.key, required this.words});
++
++  @override
++  State<SelectCardsPage> createState() => _SelectCardsPageState();
++}
++
++class _SelectCardsPageState extends State<SelectCardsPage> {
++  late final Set<int> _selected;
++
++  @override
++  void initState() {
++    super.initState();
++    _selected = Set<int>.from(List<int>.generate(widget.words.length, (i) => i));
++  }
++
++  List<Word> get _chosen {
++    final indexes = _selected.toList();
++    indexes.sort();
++    return [for (final i in indexes) widget.words[i]];
++  }
++
++  void _start(Widget Function(List<Word>) builder) {
++    final chosen = _chosen;
++    Navigator.of(context).push(
++      MaterialPageRoute(
++        builder: (context) => PagesLayout(
++          displayNavBar: false,
++          child: builder(chosen),
++        ),
++      ),
++    );
++  }
++
++  Widget _modeButton(
++    String label,
++    IconData icon,
++    Widget Function(List<Word>) builder,
++  ) {
++    return ElevatedButton.icon(
++      onPressed: _selected.isEmpty ? null : () => _start(builder),
++      icon: Icon(icon),
++      label: Text(label),
++    );
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    return Scaffold(
++      appBar: AppBar(title: Text("Choose cards (${_selected.length})")),
++      body: Column(
++        children: [
++          Padding(
++            padding: const EdgeInsets.symmetric(horizontal: 8),
++            child: Row(
++              children: [
++                TextButton(
++                  onPressed: () => setState(() {
++                    _selected.addAll(
++                      List<int>.generate(widget.words.length, (i) => i),
++                    );
++                  }),
++                  child: const Text("Select all"),
++                ),
++                TextButton(
++                  onPressed: () => setState(() => _selected.clear()),
++                  child: const Text("Clear"),
++                ),
++              ],
++            ),
++          ),
++          Expanded(
++            child: ListView.builder(
++              itemCount: widget.words.length,
++              itemBuilder: (context, index) {
++                return CheckboxListTile(
++                  value: _selected.contains(index),
++                  title: Text(widget.words[index].word ?? ""),
++                  onChanged: (checked) => setState(() {
++                    if (checked == true) {
++                      _selected.add(index);
++                    } else {
++                      _selected.remove(index);
++                    }
++                  }),
++                );
++              },
++            ),
++          ),
++        ],
++      ),
++      bottomNavigationBar: SafeArea(
++        child: Padding(
++          padding: const EdgeInsets.all(8),
++          child: Wrap(
++            spacing: 8,
++            runSpacing: 8,
++            alignment: WrapAlignment.center,
++            children: [
++              _modeButton("Flashcards", Icons.dynamic_feed,
++                  (words) => FlashcardsPage(words: words)),
++              _modeButton("Write", Icons.edit_note,
++                  (words) => WritePage(words: words)),
++              _modeButton("Learn", Icons.school,
++                  (words) => LearnPage(words: words)),
++              _modeButton("Test", Icons.quiz, (words) => TestPage(words: words)),
++              _modeButton("Match", Icons.extension,
++                  (words) => MatchPage(words: words)),
++            ],
++          ),
++        ),
++      ),
++    );
++  }
++}
+diff --git a/lib/widgets/test_page.dart b/lib/widgets/test_page.dart
+new file mode 100644
+index 0000000..0ed8484
+--- /dev/null
++++ b/lib/widgets/test_page.dart
+@@ -0,0 +1,326 @@
++import 'dart:math';
++
++import 'package:flutter/material.dart';
++import 'package:quizflow/models/word.dart';
++import 'package:quizflow/pages_layout.dart';
++import 'package:quizflow/utilities/quiz_items.dart';
++import 'package:quizflow/widgets/choice_buttons.dart';
++import 'package:quizflow/widgets/result_page.dart';
++
++enum _QuestionType { multipleChoice, trueFalse, written }
++
++class _Question {
++  final QuizItem item;
++  final _QuestionType type;
++  final List<String> options;
++  final String shownAnswer;
++  final bool shownIsCorrect;
++
++  const _Question({
++    required this.item,
++    required this.type,
++    this.options = const [],
++    this.shownAnswer = "",
++    this.shownIsCorrect = true,
++  });
++}
++
++/// A practice test: every card becomes one question, randomly multiple
++/// choice, true/false or written.
++class TestPage extends StatefulWidget {
++  final List<Word> words;
++  const TestPage({super.key, required this.words});
++
++  @override
++  State<TestPage> createState() => _TestPageState();
++}
++
++class _TestPageState extends State<TestPage> {
++  final TextEditingController _controller = TextEditingController();
++  final Random _random = Random();
++  final List<Word> _correctWords = [];
++  final List<Word> _incorrectWords = [];
++  List<_Question> _questions = [];
++  bool _loading = true;
++  int _index = 0;
++  bool _revealed = false;
++  bool _lastCorrect = false;
++  String? _selected;
++
++  @override
++  void initState() {
++    super.initState();
++    _load();
++  }
++
++  @override
++  void dispose() {
++    _controller.dispose();
++    super.dispose();
++  }
++
++  Future<void> _load() async {
++    final items = await QuizItem.load(widget.words);
++    if (!mounted) return;
++    setState(() {
++      _questions = _buildQuestions(items);
++      _loading = false;
++    });
++  }
++
++  List<_Question> _buildQuestions(List<QuizItem> items) {
++    final shuffled = List<QuizItem>.of(items);
++    shuffled.shuffle();
++    final pool = items.map((i) => i.answer).toList();
++    final questions = <_Question>[];
++
++    for (final item in shuffled) {
++      final distractors = pickDistractors(
++        exclude: item.answers,
++        pool: pool,
++        count: 3,
++      );
++
++      final types = <_QuestionType>[_QuestionType.written];
++      if (distractors.isNotEmpty) types.add(_QuestionType.trueFalse);
++      if (distractors.length >= 2) types.add(_QuestionType.multipleChoice);
++      final type = types[_random.nextInt(types.length)];
++
++      switch (type) {
++        case _QuestionType.multipleChoice:
++          final options = <String>[item.answer, ...distractors];
++          options.shuffle();
++          questions.add(
++            _Question(item: item, type: type, options: options),
++          );
++          break;
++        case _QuestionType.trueFalse:
++          final showCorrect = _random.nextBool();
++          questions.add(
++            _Question(
++              item: item,
++              type: type,
++              shownAnswer: showCorrect ? item.answer : distractors.first,
++              shownIsCorrect: showCorrect,
++            ),
++          );
++          break;
++        case _QuestionType.written:
++          questions.add(_Question(item: item, type: type));
++          break;
++      }
++    }
++    return questions;
++  }
++
++  void _record(bool correct, {String? selected}) {
++    final word = _questions[_index].item.word;
++    setState(() {
++      _revealed = true;
++      _lastCorrect = correct;
++      _selected = selected;
++      if (correct) {
++        _correctWords.add(word);
++      } else {
++        _incorrectWords.add(word);
++      }
++    });
++  }
++
++  void _next() {
++    if (_index + 1 >= _questions.length) {
++      _finish();
++      return;
++    }
++    setState(() {
++      _index++;
++      _revealed = false;
++      _selected = null;
++      _controller.clear();
++    });
++  }
++
++  void _finish() {
++    final retryWords = List<Word>.of(_incorrectWords);
++    Navigator.of(context).pushReplacement(
++      MaterialPageRoute(
++        builder: (context) => ResultPage(
++          correctWords: List<Word>.of(_correctWords),
++          incorrectWords: List<Word>.of(_incorrectWords),
++          tryAgainWithIncorrectPage: MaterialPageRoute(
++            builder: (context) => PagesLayout(
++              displayNavBar: false,
++              child: TestPage(words: retryWords),
++            ),
++          ),
++        ),
++      ),
++    );
++  }
++
++  List<Widget> _buildBody(_Question q) {
++    switch (q.type) {
++      case _QuestionType.multipleChoice:
++        return [
++          const Text("Choose the correct answer:"),
++          const SizedBox(height: 8),
++          ChoiceButtons(
++            options: q.options,
++            correct: [q.item.answer],
++            selected: _selected,
++            revealed: _revealed,
++            onSelect: (option) =>
++                _record(option == q.item.answer, selected: option),
++          ),
++        ];
++      case _QuestionType.trueFalse:
++        return [
++          const Text("Is this the correct answer?"),
++          const SizedBox(height: 8),
++          Card(
++            child: Padding(
++              padding: const EdgeInsets.all(16),
++              child: Text(
++                q.shownAnswer,
++                textAlign: TextAlign.center,
++                style: const TextStyle(fontSize: 20),
++              ),
++            ),
++          ),
++          const SizedBox(height: 8),
++          Row(
++            children: [
++              Expanded(
++                child: ElevatedButton(
++                  onPressed:
++                      _revealed ? null : () => _record(q.shownIsCorrect),
++                  child: const Text("True"),
++                ),
++              ),
++              const SizedBox(width: 12),
++              Expanded(
++                child: ElevatedButton(
++                  onPressed:
++                      _revealed ? null : () => _record(!q.shownIsCorrect),
++                  child: const Text("False"),
++                ),
++              ),
++            ],
++          ),
++        ];
++      case _QuestionType.written:
++        return [
++          TextField(
++            controller: _controller,
++            enabled: !_revealed,
++            decoration: const InputDecoration(
++              labelText: "Type the answer",
++              border: OutlineInputBorder(),
++            ),
++            onSubmitted: (text) {
++              if (_revealed) return;
++              _record(isAnswerCorrect(text, q.item.answers));
++            },
++          ),
++          const SizedBox(height: 8),
++          Row(
++            children: [
++              Expanded(
++                child: ElevatedButton(
++                  onPressed: _revealed
++                      ? null
++                      : () => _record(
++                            isAnswerCorrect(_controller.text, q.item.answers),
++                          ),
++                  child: const Text("Check"),
++                ),
++              ),
++              const SizedBox(width: 12),
++              Expanded(
++                child: OutlinedButton(
++                  onPressed: _revealed ? null : () => _record(false),
++                  child: const Text("Don't know"),
++                ),
++              ),
++            ],
++          ),
++        ];
++    }
++  }
++
++  List<Widget> _buildFeedback(_Question q) {
++    final isLast = _index + 1 >= _questions.length;
++    return [
++      const SizedBox(height: 16),
++      Text(
++        _lastCorrect ? "Correct! 😊👏" : "Incorrect 🫣",
++        textAlign: TextAlign.center,
++        style: TextStyle(
++          fontSize: 18,
++          fontWeight: FontWeight.bold,
++          color: _lastCorrect ? Colors.green : Colors.red,
++        ),
++      ),
++      if (!_lastCorrect)
++        Padding(
++          padding: const EdgeInsets.only(top: 8),
++          child: Text(
++            "Correct answer: ${q.item.answers.join(" / ")}",
++            textAlign: TextAlign.center,
++            style: const TextStyle(fontWeight: FontWeight.bold),
++          ),
++        ),
++      const SizedBox(height: 16),
++      ElevatedButton(
++        onPressed: _next,
++        child: Text(isLast ? "Finish" : "Next"),
++      ),
++    ];
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    if (_loading) {
++      return Scaffold(
++        appBar: AppBar(title: const Text("Test")),
++        body: const Center(child: CircularProgressIndicator()),
++      );
++    }
++    if (_questions.isEmpty) {
++      return Scaffold(
++        appBar: AppBar(title: const Text("Test")),
++        body: const Center(child: Text("No cards with answers to test.")),
++      );
++    }
++
++    final q = _questions[_index];
++    return Scaffold(
++      appBar: AppBar(title: Text("Test ${_index + 1}/${_questions.length}")),
++      body: SafeArea(
++        child: SingleChildScrollView(
++          padding: const EdgeInsets.all(16),
++          child: Column(
++            crossAxisAlignment: CrossAxisAlignment.stretch,
++            children: [
++              LinearProgressIndicator(value: _index / _questions.length),
++              const SizedBox(height: 24),
++              Card(
++                child: Padding(
++                  padding: const EdgeInsets.all(20),
++                  child: Text(
++                    q.item.term,
++                    textAlign: TextAlign.center,
++                    style: const TextStyle(fontSize: 24),
++                  ),
++                ),
++              ),
++              const SizedBox(height: 16),
++              ..._buildBody(q),
++              if (_revealed) ..._buildFeedback(q),
++            ],
++          ),
++        ),
++      ),
++    );
++  }
++}
+diff --git a/lib/widgets/voc_details_page.dart b/lib/widgets/voc_details_page.dart
+index 5c84297..3d9b858 100644
+--- a/lib/widgets/voc_details_page.dart
++++ b/lib/widgets/voc_details_page.dart
+@@ -7,6 +7,10 @@ import 'package:quizflow/utilities/database.dart';
+ import 'package:quizflow/utilities/utils.dart';
+ import 'package:quizflow/widgets/flashcards_page.dart';
+ import 'package:quizflow/widgets/home_page.dart';
++import 'package:quizflow/widgets/learn_page.dart';
++import 'package:quizflow/widgets/match_page.dart';
++import 'package:quizflow/widgets/select_cards_page.dart';
++import 'package:quizflow/widgets/test_page.dart';
+ import 'package:quizflow/widgets/subset_card.dart';
+ import 'package:quizflow/widgets/voc_editor_page.dart';
+ import 'package:quizflow/widgets/word_card.dart';
+@@ -47,6 +51,28 @@ class _VocDetailsPageState extends State<VocDetailsPage> {
+     super.initState();
+   }
+ 
++  Widget _modeButton(
++      String label, IconData icon, Widget Function(List<Word>) builder) {
++    return Padding(
++      padding: const EdgeInsets.only(top: 10),
++      child: SizedBox(
++        width: double.infinity,
++        child: ElevatedButton.icon(
++          onPressed: () {
++            Navigator.of(context).push(
++              MaterialPageRoute(
++                  builder: (context) => PagesLayout(
++                      displayNavBar: false,
++                      child: builder(List<Word>.of(words)))),
++            );
++          },
++          label: Text(label),
++          icon: Icon(icon),
++        ),
++      ),
++    );
++  }
++
+   @override
+   Widget build(BuildContext context) {
+     return Scaffold(
+@@ -174,6 +200,30 @@ class _VocDetailsPageState extends State<VocDetailsPage> {
+                   icon: const Icon(Icons.dynamic_feed),
+                 ),
+               ),
++              _modeButton("Learn", Icons.school, (list) => LearnPage(words: list)),
++              _modeButton("Test", Icons.quiz, (list) => TestPage(words: list)),
++              _modeButton(
++                  "Match", Icons.extension, (list) => MatchPage(words: list)),
++              Padding(
++                padding: const EdgeInsets.only(top: 10),
++                child: SizedBox(
++                  width: double.infinity,
++                  child: OutlinedButton.icon(
++                    onPressed: () {
++                      Navigator.of(context).push(
++                        MaterialPageRoute(
++                            builder: (context) => PagesLayout(
++                                displayNavBar: false,
++                                child: SelectCardsPage(
++                                  words: List<Word>.of(words),
++                                ))),
++                      );
++                    },
++                    label: const Text("Choose cards"),
++                    icon: const Icon(Icons.checklist),
++                  ),
++                ),
++              ),
+               Visibility(
+                   visible: subsets.isNotEmpty,
+                   child: const Column(
