@@ -136,10 +136,10 @@ index 0000000..feae949
 +}
 diff --git a/lib/widgets/learn_page.dart b/lib/widgets/learn_page.dart
 new file mode 100644
-index 0000000..3f1bfa1
+index 0000000..c4a4e6c
 --- /dev/null
 +++ b/lib/widgets/learn_page.dart
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,328 @@
 +import 'dart:math';
 +
 +import 'package:flutter/material.dart';
@@ -153,6 +153,7 @@ index 0000000..3f1bfa1
 +  final QuizItem item;
 +  int level = 0;
 +  bool everWrong = false;
++  bool seen = false;
 +
 +  _LearnCard(this.item);
 +}
@@ -225,6 +226,7 @@ index 0000000..3f1bfa1
 +    }
 +
 +    final card = _queue.removeAt(0);
++    card.seen = true;
 +    final item = card.item;
 +
 +    var prompt = item.term;
@@ -342,17 +344,31 @@ index 0000000..3f1bfa1
 +    }
 +
 +    final mastered = _cards.where((c) => c.level >= _masteredLevel).length;
++    final fresh = _cards.where((c) => !c.seen).length;
++    final inProgress = _cards.length - mastered - fresh;
++    final steps = _cards.fold<int>(
++      0,
++      (sum, c) => sum + min(c.level, _masteredLevel),
++    );
++    final progress = steps / (_cards.length * _masteredLevel);
 +
 +    return Scaffold(
-+      appBar: AppBar(title: Text("Learn $mastered/${_cards.length}")),
++      appBar: AppBar(title: const Text("Learn")),
 +      body: SafeArea(
 +        child: SingleChildScrollView(
 +          padding: const EdgeInsets.all(16),
 +          child: Column(
 +            crossAxisAlignment: CrossAxisAlignment.stretch,
 +            children: [
-+              LinearProgressIndicator(value: mastered / _cards.length),
-+              const SizedBox(height: 24),
++              LinearProgressIndicator(value: progress),
++              const SizedBox(height: 8),
++              Text(
++                "${(progress * 100).round()}%  ·  Learned $mastered  ·  "
++                "In progress $inProgress  ·  New $fresh",
++                textAlign: TextAlign.center,
++                style: const TextStyle(fontSize: 12),
++              ),
++              const SizedBox(height: 16),
 +              Text(_instruction, textAlign: TextAlign.center),
 +              const SizedBox(height: 8),
 +              Card(
